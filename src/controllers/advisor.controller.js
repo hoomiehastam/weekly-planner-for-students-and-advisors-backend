@@ -196,15 +196,19 @@ async function acceptStudentRequest(req, res, next) {
       return res.status(404).json({ error: 'درخواست یافت نشد یا قبلاً تصمیم گرفته شده' });
     }
     // سقف دانش‌آموز فعال: مشاور مستقل → سقف شخصی؛ مشاور آموزشگاهی → سقف آموزشگاه
+    // اگر ظرفیت پر باشد، دانش‌آموز اضافه می‌شود ولی تا زمان پرداخت ارتقای ظرفیت قفل (capacityLocked) می‌ماند
     const room = await getAdvisorRoom(req.user);
-    if (!room.ok) {
-      return res.status(403).json({ error: room.error, code: 'CAPACITY_FULL' });
-    }
+    const locked = !room.ok;
     await prisma.advisorStudentLink.update({
       where: { id },
-      data: { status: 'ACTIVE' },
+      data: { status: 'ACTIVE', capacityLocked: locked },
     });
-    res.json({ message: 'دانش‌آموز قبول شد. اکنون می‌توانید برای او برنامه و آزمون بسازید.' });
+    res.json({
+      message: locked
+        ? 'دانش‌آموز اضافه شد، ولی به‌دلیل تکمیل ظرفیت تا زمان پرداخت و تأیید ظرفیت مازاد قفل می‌ماند.'
+        : 'دانش‌آموز قبول شد. اکنون می‌توانید برای او برنامه و آزمون بسازید.',
+      capacityLocked: locked,
+    });
   } catch (err) {
     next(err);
   }
@@ -232,6 +236,85 @@ async function rejectStudentRequest(req, res, next) {
   }
 }
 
+// مشاور: قطع اتصال یک دانش‌آموز از خودش (حساب و سوابق دانش‌آموز حفظ می‌شود)
+async function unlinkStudent(req, res, next) {
+  try {
+    const { studentId } = req.params;
+    const deleted = await prisma.advisorStudentLink.deleteMany({
+      where: { advisorId: req.user.id, studentId },
+    });
+    if (deleted.count === 0) {
+      return res.status(404).json({ error: 'اتصال فعالی با این دانش‌آموز یافت نشد' });
+    }
+    res.json({ message: 'اتصال دانش‌آموز قطع شد و ظرفیت شما آزاد گردید.' });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// مشاور: قطع همکاری با آموزشگاه و مستقل شدن
+// keepStudentIds: شناسه‌ی دانش‌آموزانی که مشاور مایل است با او بمانند (منتظر تأیید دانش‌آموز: KEEP_PENDING)
+async function leaveInstitute(req, res, next) {
+  try {
+    const advisorId = req.user.id;
+    if (!req.user.instituteId) {
+      return res.status(400).json({ error: 'شما در حال حاضر عضو هیچ آموزشگاهی نیستید' });
+    }
+    const keepIds = Array.isArray(req.body?.keepStudentIds)
+      ? req.body.keepStudentIds.map(String)
+      : [];
+    const oldInstituteId = req.user.instituteId;
+
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: advisorId },
+        data: { instituteId: null },
+      });
+      await tx.institute.updateMany({
+        where: { id: oldInstituteId, leaderId: advisorId },
+        data: { leaderId: null },
+      });
+
+      const activeLinks = await tx.advisorStudentLink.findMany({
+        where: { advisorId, status: { in: ['ACTIVE', 'PENDING'] } },
+        select: { id: true, studentId: true },
+      });
+
+      const toKeepIds = activeLinks.filter((l) => keepIds.includes(l.studentId)).map((l) => l.id);
+      const toDropIds = activeLinks.filter((l) => !keepIds.includes(l.studentId)).map((l) => l.id);
+
+      if (toKeepIds.length > 0) {
+        await tx.advisorStudentLink.updateMany({
+          where: { id: { in: toKeepIds } },
+          data: { status: 'KEEP_PENDING', capacityLocked: false },
+        });
+      }
+      if (toDropIds.length > 0) {
+        await tx.advisorStudentLink.deleteMany({
+          where: { id: { in: toDropIds } },
+        });
+      }
+      return { keptPendingCount: toKeepIds.length, unlinkedCount: toDropIds.length };
+    });
+
+    const { hasEffectiveAccess } = require('../utils/subscription');
+    const needsSubscription = !hasEffectiveAccess(
+      { ...req.user, instituteId: null },
+      { userSub: req.user.subscription, instituteSub: null }
+    );
+
+    res.json({
+      message: needsSubscription
+        ? 'از آموزشگاه جدا شدید. برای استفاده‌ی مستقل از پلتفرم، اشتراک مشاور مستقل را فعال کنید.'
+        : 'از آموزشگاه جدا شدید و به مشاور مستقل تبدیل شدید.',
+      ...result,
+      needsSubscription,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   listActiveAdvisors,
   listPublicInstitutes,
@@ -239,4 +322,6 @@ module.exports = {
   listActiveStudents,
   acceptStudentRequest,
   rejectStudentRequest,
+  unlinkStudent,
+  leaveInstitute,
 };

@@ -83,6 +83,7 @@ enum AdvisorLinkStatus {
   PENDING
   ACTIVE
   REJECTED
+  KEEP_PENDING
 }
 
 // مؤسسه‌ی آموزشی (آزمون‌ساز کنکور/آموزشگاه)
@@ -224,7 +225,11 @@ model DepositRequest {
   // عکس رسید به‌صورت data URL (همان الگوی عکس پروفایل/سؤال آزمون) حداکثر ~۵۰۰KB
   // در MySQL باید LongText باشد چون String پیش‌فرض به VARCHAR(191) نگاشت می‌شود
   receiptImageUrl String            @db.LongText
-  amount          BigInt? // مبلغ واریزی اختیاری (ریال) — برای شفافیت
+  // مبلغ واریزی اختیاری (تومان) — برای شفافیت
+  amount               BigInt?
+  // ظرفیت درخواستی هنگام تمدید/ارتقا بر اساس فرمول (برای مشاور مستقل و مؤسسه)
+  requestedMaxStudents Int?
+  requestedMaxAdvisors Int?
   // توضیح کوتاه پرداخت‌کننده (مثل «تمدید ماهانه آبان») — سقف اپلیکیشن ۳۰۰ کاراکتر است
   note            String?           @db.Text
   status          DepositStatus     @default(PENDING)
@@ -454,10 +459,13 @@ model AdvisorStudentLink {
   weeklyGoalMinutes Int?
 
   // وضعیت اتصال:
-  //   PENDING  — دانش‌آموز درخواست داده، مشاور هنوز تصمیم نگرفته
-  //   ACTIVE   — مشاور پذیرفته، می‌تواند برنامه/آزمون/یادآور بسازد
-  //   REJECTED — مشاور رد کرده، دانش‌آموز باید مشاور دیگری انتخاب کند
+  //   PENDING      — دانش‌آموز درخواست داده، مشاور هنوز تصمیم نگرفته
+  //   ACTIVE       — مشاور پذیرفته، می‌تواند برنامه/آزمون/یادآور بسازد
+  //   REJECTED     — مشاور رد کرده، دانش‌آموز باید مشاور دیگری انتخاب کند
+  //   KEEP_PENDING — مشاور از مؤسسه جدا شده و درخواست حفظ ارتباط داده؛ منتظر تأیید دانش‌آموز
   status AdvisorLinkStatus @default(PENDING)
+  // قفل ظرفیت: اگر دانش‌آموز مازاد بر ظرفیت فعلی مشاور/مؤسسه اضافه شده باشد، تا زمان تأیید پرداخت ارتقا قفل می‌ماند
+  capacityLocked Boolean @default(false)
 
   advisor User @relation("AdvisorSide", fields: [advisorId], references: [id], onDelete: Cascade)
   student User @relation("StudentSide", fields: [studentId], references: [id], onDelete: Cascade)

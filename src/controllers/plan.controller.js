@@ -352,6 +352,9 @@ async function createPlan(req, res, next) {
     if (!link) {
       return res.status(403).json({ error: 'این دانش‌آموز به شما متصل نیست یا هنوز تأیید نکرده‌اید' });
     }
+    if (link.capacityLocked) {
+      return res.status(403).json({ error: 'پنل این دانش‌آموز به‌دلیل تکمیل ظرفیت قفل است؛ پس از پرداخت و تأیید ظرفیت مازاد فعال می‌شود.', code: 'CAPACITY_LOCKED' });
+    }
 
     // اعتبارسنجی تگ‌ها قبل از ساخت
     for (const d of days) {
@@ -761,6 +764,9 @@ async function createExamDrafts(req, res, next) {
     });
     if (!link) {
       return res.status(403).json({ error: 'این دانش‌آموز به شما متصل نیست یا هنوز تأیید نشده' });
+    }
+    if (link.capacityLocked) {
+      return res.status(403).json({ error: 'پنل این دانش‌آموز به‌دلیل تکمیل ظرفیت قفل است؛ پس از پرداخت و تأیید ظرفیت مازاد فعال می‌شود.', code: 'CAPACITY_LOCKED' });
     }
 
     const fromDate = new Date(from);

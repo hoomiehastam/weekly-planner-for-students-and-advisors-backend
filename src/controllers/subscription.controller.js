@@ -1,6 +1,15 @@
 const prisma = require('../config/prisma');
 const { isSubscriptionActive, effectiveAccessInfo, remainingInstituteCapacity, CAPACITY_ERROR } = require('../utils/subscription');
 const { getActiveDiscountPercent, applyDiscount, activateReferralForPayer } = require('../utils/referral');
+const {
+  PRICING,
+  computeAdvisorMonthlyPrice,
+  computeInstituteMonthlyPrice,
+  countActiveStudentsOfAdvisor,
+  countActiveStudentsOfInstitute,
+  unlockCapacityLockedStudentsForAdvisor,
+  unlockCapacityLockedStudentsForInstitute,
+} = require('../utils/capacity');
 
 // ====== اشتراک کاربر لاگین‌شده ======
 // وضعیت اشتراک فردی + اشتراک مؤسسه (اگر عضو باشد) + دسترسی مؤثر
@@ -303,7 +312,40 @@ async function getDepositContext(req, res, next) {
         : payee.monthlyPrice;
     }
 
-    res.json({ payee, systemCard });
+    let capacityInfo = null;
+    if (isManager && user.instituteId) {
+      const [instSub, activeAdvisors, activeStudents, lockedStudents] = await Promise.all([
+        prisma.instituteSubscription.findUnique({ where: { instituteId: user.instituteId } }),
+        prisma.user.count({ where: { instituteId: user.instituteId, role: 'ADVISOR', status: 'ACTIVE' } }),
+        countActiveStudentsOfInstitute(user.instituteId),
+        prisma.advisorStudentLink.count({
+          where: { status: 'ACTIVE', capacityLocked: true, student: { instituteId: user.instituteId, role: 'STUDENT' } },
+        }),
+      ]);
+      capacityInfo = {
+        scope: 'INSTITUTE',
+        maxAdvisors: instSub?.maxAdvisors ?? null,
+        maxStudents: instSub?.maxStudents ?? null,
+        activeAdvisors,
+        activeStudents,
+        lockedStudents,
+      };
+    } else if (user.role === 'ADVISOR' && !user.instituteId) {
+      const [activeStudents, lockedStudents] = await Promise.all([
+        countActiveStudentsOfAdvisor(user.id),
+        prisma.advisorStudentLink.count({
+          where: { advisorId: user.id, status: 'ACTIVE', capacityLocked: true },
+        }),
+      ]);
+      capacityInfo = {
+        scope: 'ADVISOR',
+        maxStudents: user.maxActiveStudents ?? null,
+        activeStudents,
+        lockedStudents,
+      };
+    }
+
+    res.json({ payee, systemCard, pricing: PRICING, capacityInfo });
   } catch (err) {
     next(err);
   }
@@ -314,7 +356,20 @@ async function getDepositContext(req, res, next) {
 // body: { targetKind: 'USER'|'INSTITUTE', targetId, receiptImageUrl, amount?, note? }
 async function createDeposit(req, res, next) {
   try {
-    const { targetKind, targetId, receiptImageUrl, amount, note } = req.body;
+    const { targetKind, targetId, receiptImageUrl, amount, note, requestedMaxStudents, requestedMaxAdvisors } = req.body;
+
+    const reqMaxStudents = requestedMaxStudents !== undefined && requestedMaxStudents !== null && requestedMaxStudents !== ''
+      ? Number(requestedMaxStudents)
+      : null;
+    const reqMaxAdvisors = requestedMaxAdvisors !== undefined && requestedMaxAdvisors !== null && requestedMaxAdvisors !== ''
+      ? Number(requestedMaxAdvisors)
+      : null;
+    if (reqMaxStudents !== null && (!Number.isInteger(reqMaxStudents) || reqMaxStudents < 1 || reqMaxStudents > 100000)) {
+      return res.status(400).json({ error: 'تعداد دانش‌آموز درخواستی نامعتبر است' });
+    }
+    if (reqMaxAdvisors !== null && (!Number.isInteger(reqMaxAdvisors) || reqMaxAdvisors < 1 || reqMaxAdvisors > 10000)) {
+      return res.status(400).json({ error: 'تعداد مشاور درخواستی نامعتبر است' });
+    }
 
     // اعتبارسنجی مقصد و تعیین صاحب کارت (تأییدکننده)
     let ownerId;
@@ -322,12 +377,9 @@ async function createDeposit(req, res, next) {
     if (targetKind === 'INSTITUTE') {
       const inst = await prisma.institute.findUnique({ where: { id: targetId } });
       if (!inst) return res.status(404).json({ error: 'مؤسسه یافت نشد' });
-      // صاحب کارتِ مؤسسه: مدیر رسمی یا سردار تعیین‌شده
-      const manager = inst.leaderId
-        ? await prisma.user.findUnique({ where: { id: inst.leaderId } })
-        : await prisma.user.findFirst({ where: { role: 'INSTITUTE_MANAGER', instituteId: inst.id } });
-      if (!manager) return res.status(400).json({ error: 'مدیری برای تأیید واریز این مؤسسه تعیین نشده است' });
-      ownerId = manager.id;
+      const superadmin = await prisma.user.findFirst({ where: { role: 'SUPERADMIN', status: 'ACTIVE' }, orderBy: { createdAt: 'asc' } });
+      if (!superadmin) return res.status(400).json({ error: 'سوپرادمینی برای تأیید یافت نشد' });
+      ownerId = superadmin.id;
       targetTitle = inst.name;
     } else {
       const targetUser = await prisma.user.findUnique({ where: { id: targetId } });
@@ -418,6 +470,8 @@ async function createDeposit(req, res, next) {
         targetId,
         receiptImageUrl,
         amount: amount != null ? BigInt(amount) : null,
+        requestedMaxStudents: reqMaxStudents,
+        requestedMaxAdvisors: reqMaxAdvisors,
         note: note || null,
       },
       include: {
@@ -492,8 +546,16 @@ async function approveDeposit(req, res, next) {
       effectiveAmount = corrected;
     }
 
-    // قیمت ماهانه برای محاسبه‌ی خودکار روزها (تومان)
-    const monthlyPrice = await resolveMonthlyPriceForDeposit(deposit);
+    // قیمت ماهانه برای محاسبه‌ی خودکار روزها (تومان) — اگر ظرفیت فرمولی درخواست شده باشد، فرمول اولویت دارد
+    let monthlyPrice = await resolveMonthlyPriceForDeposit(deposit);
+    if (deposit.targetKind === 'INSTITUTE' && (deposit.requestedMaxAdvisors != null || deposit.requestedMaxStudents != null)) {
+      const instSub = await prisma.instituteSubscription.findUnique({ where: { instituteId: deposit.targetId } });
+      const effAdv = deposit.requestedMaxAdvisors ?? instSub?.maxAdvisors ?? 1;
+      const effStu = deposit.requestedMaxStudents ?? instSub?.maxStudents ?? 1;
+      monthlyPrice = computeInstituteMonthlyPrice(effAdv, effStu) ?? monthlyPrice;
+    } else if (deposit.targetKind === 'USER' && deposit.requestedMaxStudents != null) {
+      monthlyPrice = computeAdvisorMonthlyPrice(deposit.requestedMaxStudents) ?? monthlyPrice;
+    }
 
     // محاسبه‌ی روزها: اولویت با محاسبه‌ی خودکار از مبلغ؛ در نبودِ مبلغ یا قیمت، days دستی
     let finalDays;
@@ -524,6 +586,25 @@ async function approveDeposit(req, res, next) {
 
     const newEndsAt = await extendSubscription(deposit.targetKind, deposit.targetId, finalDays, `DEPOSIT:${deposit.id}`);
 
+    // اعمال ظرفیت جدید درخواستی و باز کردن قفل دانش‌آموزان در انتظار ظرفیت
+    let unlockedCount = 0;
+    if (deposit.targetKind === 'USER' && deposit.requestedMaxStudents != null) {
+      await prisma.user.update({
+        where: { id: deposit.targetId },
+        data: { maxActiveStudents: deposit.requestedMaxStudents },
+      });
+      unlockedCount = await unlockCapacityLockedStudentsForAdvisor(deposit.targetId, deposit.requestedMaxStudents);
+    } else if (deposit.targetKind === 'INSTITUTE' && (deposit.requestedMaxStudents != null || deposit.requestedMaxAdvisors != null)) {
+      const subPatch = {};
+      if (deposit.requestedMaxStudents != null) subPatch.maxStudents = deposit.requestedMaxStudents;
+      if (deposit.requestedMaxAdvisors != null) subPatch.maxAdvisors = deposit.requestedMaxAdvisors;
+      await prisma.instituteSubscription.updateMany({
+        where: { instituteId: deposit.targetId },
+        data: subPatch,
+      });
+      unlockedCount = await unlockCapacityLockedStudentsForInstitute(deposit.targetId, deposit.requestedMaxStudents ?? null);
+    }
+
     const updated = await prisma.depositRequest.update({
       where: { id },
       data: { status: 'APPROVED', approvedDays: finalDays, decidedAt: new Date(), newEndsAt, decisionNote: decisionNote || null },
@@ -538,10 +619,11 @@ async function approveDeposit(req, res, next) {
     }
 
     res.json({
-      message: `رسید تأیید شد؛ اشتراک ${finalDays} روز تمدید شد${autoCalculated ? ' (محاسبه‌ی خودکار بر اساس مبلغ)' : ''}`,
+      message: `رسید تأیید شد؛ اشتراک ${finalDays} روز تمدید شد${autoCalculated ? ' (محاسبه‌ی خودکار بر اساس مبلغ)' : ''}${unlockedCount > 0 ? ` و ${unlockedCount} دانش‌آموز در انتظار ظرفیت فعال شدند` : ''}`,
       deposit: serializeDeposit(updated),
       newEndsAt,
       days: finalDays,
+      unlockedCount,
     });
   } catch (err) {
     next(err);

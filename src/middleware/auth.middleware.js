@@ -19,6 +19,7 @@ function isSubscriptionExempt(method, url) {
   const path = (url || '').split('?')[0];
   // اندپوینت‌های اشتراک و واریز — همه‌ی متدها آزادند تا کاربر وضعیتش را ببیند، شماره کارت مقصد را دریافت کند و رسید بفرستد
   if (path.startsWith('/api/subscription') || path.startsWith('/api/deposits')) return true;
+  if (path.startsWith('/api/students/me/advisor')) return true;
   if (!SUBSCRIPTION_EXEMPT_PATHS.includes(path)) return false;
   // خواندن و تغییر پروفایل/رمز آزاد است؛ ولی تغییر داده‌های دیگر نه
   return ['GET', 'PUT'].includes(method) || path !== '/api/auth/me';
@@ -73,6 +74,19 @@ async function authenticate(req, res, next) {
         error: 'اشتراک شما به پایان رسیده است. برای تمدید، به صفحه‌ی واریز بروید.',
         code: 'SUBSCRIPTION_EXPIRED',
       });
+    }
+
+    if (user.role === 'STUDENT' && !isSubscriptionExempt(req.method, req.originalUrl || req.url)) {
+      const lockedLink = await prisma.advisorStudentLink.findFirst({
+        where: { studentId: user.id, status: 'ACTIVE', capacityLocked: true },
+        select: { id: true },
+      });
+      if (lockedLink) {
+        return res.status(403).json({
+          error: 'پنل شما به‌دلیل تکمیل ظرفیت مشاور یا مؤسسه هنوز فعال نشده است؛ پس از تأیید پرداخت ارتقای ظرفیت به‌صورت خودکار فعال می‌شود.',
+          code: 'CAPACITY_LOCKED',
+        });
+      }
     }
 
     next();

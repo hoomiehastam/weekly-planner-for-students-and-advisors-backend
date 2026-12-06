@@ -8,6 +8,8 @@ const {
   listActiveStudents,
   acceptStudentRequest,
   rejectStudentRequest,
+  unlinkStudent,
+  leaveInstitute,
 } = require('../controllers/advisor.controller');
 
 // مسیرهای عمومی (بدون نیاز به ورود) — برای فرم ثبت‌نام
@@ -24,5 +26,9 @@ router.get('/me/active-students', listActiveStudents);
 // قبول/رد یک درخواست
 router.post('/me/requests/:id/accept', acceptStudentRequest);
 router.post('/me/requests/:id/reject', rejectStudentRequest);
+// قطع اتصال یک دانش‌آموز از مشاور
+router.delete('/me/students/:studentId', unlinkStudent);
+// قطع همکاری مشاور با آموزشگاه و مستقل شدن
+router.post('/me/leave-institute', leaveInstitute);
 
 module.exports = router;

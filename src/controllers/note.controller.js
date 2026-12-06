@@ -12,7 +12,7 @@ const MAX_NOTES_PER_STUDENT = 500;
 // دانش‌آموز باید اتصال فعال (ACTIVE) به همین مشاور داشته باشد
 async function assertOwnStudent(advisorId, studentId) {
   const link = await prisma.advisorStudentLink.findFirst({
-    where: { advisorId, studentId, status: 'ACTIVE' },
+    where: { advisorId, studentId, status: 'ACTIVE', capacityLocked: false },
     select: { id: true },
   });
   return !!link;

@@ -30,6 +30,7 @@ const {
   listAuditLogs,
   setAdvisorStudentLimit,
   setInstituteReferral,
+  assignStudentAdvisor,
 } = require('../controllers/admin.controller');
 const { validate, schemas } = require('../utils/validators');
 
@@ -62,6 +63,7 @@ router.post('/users/:id/otp', validate(schemas.createOtp), createUserOtp);
 
 // ====== مدیریت دانش‌آموزان ======
 router.get('/students/overview', listStudentsOverview);
+router.patch('/students/:id/advisor', assignStudentAdvisor);
 router.post('/students/:id/deactivate', deactivateStudent);
 router.post('/students/:id/reactivate', reactivateStudent);
 router.delete('/students/:id', deleteStudent);

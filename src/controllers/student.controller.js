@@ -35,7 +35,8 @@ async function listMyStudents(req, res, next) {
     const students = links.map(({ student: { status, ...student }, ...link }) => ({
       ...student,
       accountStatus: status,
-      isActive: status === 'ACTIVE',
+      isActive: status === 'ACTIVE' && !link.capacityLocked,
+      capacityLocked: !!link.capacityLocked,
       linkId: link.id,
       linkStatus: link.status,
       weeklyGoalMinutes: link.weeklyGoalMinutes,
@@ -86,6 +87,9 @@ async function setStudentWeeklyGoal(req, res, next) {
     if (!link) {
       return res.status(403).json({ error: 'این دانش‌آموز به شما متصل نیست یا هنوز تأیید نشده' });
     }
+    if (link.capacityLocked) {
+      return res.status(403).json({ error: 'پنل این دانش‌آموز به‌دلیل تکمیل ظرفیت قفل است؛ پس از پرداخت و تأیید ظرفیت مازاد فعال می‌شود.', code: 'CAPACITY_LOCKED' });
+    }
 
     await prisma.advisorStudentLink.update({
       where: { id: link.id },
@@ -104,7 +108,7 @@ async function setStudentWeeklyGoal(req, res, next) {
 async function getMyAdvisor(req, res, next) {
   try {
     const link = await prisma.advisorStudentLink.findFirst({
-      where: { studentId: req.user.id, status: { in: ['PENDING', 'ACTIVE', 'REJECTED'] } },
+      where: { studentId: req.user.id, status: { in: ['PENDING', 'ACTIVE', 'REJECTED', 'KEEP_PENDING'] } },
       include: {
         advisor: {
           select: {
@@ -124,7 +128,47 @@ async function getMyAdvisor(req, res, next) {
     res.json({
       advisor: link.advisor,
       linkStatus: link.status,
+      capacityLocked: !!link.capacityLocked,
       linkCreatedAt: link.createdAt,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// دانش‌آموز: پاسخ به درخواست حفظ ارتباط مشاور پس از خروج مشاور از آموزشگاه (KEEP_PENDING)
+async function respondKeepAdvisor(req, res, next) {
+  try {
+    const accept = !!req.body?.accept;
+    const link = await prisma.advisorStudentLink.findFirst({
+      where: { studentId: req.user.id, status: 'KEEP_PENDING' },
+      include: { advisor: true },
+    });
+    if (!link) {
+      return res.status(404).json({ error: 'درخواست حفظ ارتباطی در انتظار تأیید نیست' });
+    }
+    if (!accept) {
+      await prisma.advisorStudentLink.delete({ where: { id: link.id } });
+      return res.json({ message: 'ارتباط شما با این مشاور قطع شد؛ می‌توانید مشاور جدید انتخاب کنید.', accepted: false });
+    }
+    const room = await getAdvisorRoom(link.advisor);
+    const locked = !room.ok;
+    await prisma.$transaction([
+      prisma.advisorStudentLink.update({
+        where: { id: link.id },
+        data: { status: 'ACTIVE', capacityLocked: locked },
+      }),
+      prisma.user.update({
+        where: { id: req.user.id },
+        data: { instituteId: link.advisor.instituteId || null },
+      }),
+    ]);
+    res.json({
+      message: locked
+        ? 'ارتباط تأیید شد، ولی به‌دلیل تکمیل ظرفیت مشاور تا زمان ارتقای ظرفیت قفل می‌ماند.'
+        : 'ارتباط شما با مشاور با موفقیت تأیید شد.',
+      accepted: true,
+      capacityLocked: locked,
     });
   } catch (err) {
     next(err);
@@ -203,4 +247,4 @@ async function chooseMyAdvisor(req, res, next) {
   }
 }
 
-module.exports = { listMyStudents, getMyWeeklyGoal, setStudentWeeklyGoal, getMyAdvisor, chooseMyAdvisor };
+module.exports = { listMyStudents, getMyWeeklyGoal, setStudentWeeklyGoal, getMyAdvisor, chooseMyAdvisor, respondKeepAdvisor };

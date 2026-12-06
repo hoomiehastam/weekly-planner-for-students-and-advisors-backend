@@ -13,7 +13,7 @@ async function getStudentAccess(actorId, studentId) {
   if (actorId === studentId) return 'SELF';
   const [self, advisor, parent] = await Promise.all([
     prisma.user.findUnique({ where: { id: studentId }, select: { id: true } }),
-    prisma.advisorStudentLink.findFirst({ where: { advisorId: actorId, studentId, status: 'ACTIVE' } }),
+    prisma.advisorStudentLink.findFirst({ where: { advisorId: actorId, studentId, status: 'ACTIVE', capacityLocked: false } }),
     prisma.parentLink.findFirst({ where: { parentId: actorId, studentId } }),
   ]);
   if (!self) return null;

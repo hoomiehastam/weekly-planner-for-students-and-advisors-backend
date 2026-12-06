@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const { sendOtpEmail } = require('../utils/mailer');
 const { remainingInstituteCapacity, CAPACITY_ERROR } = require('../utils/subscription');
-const { isStudentCountable, countActiveStudentsOfAdvisor, countActiveStudentsOfInstitute } = require('../utils/capacity');
+const { isStudentCountable, countActiveStudentsOfAdvisor, countActiveStudentsOfInstitute, getAdvisorRoom } = require('../utils/capacity');
 const { writeAuditLog } = require('../utils/audit');
 const { pruneAdvisorStudentLinks, deleteUserRelatedRows } = require('../utils/orphans');
 const { normalizePhone, validatePassword } = require('../utils/normalizers');
@@ -1371,7 +1371,75 @@ async function setInstituteReferral(req, res, next) {
   }
 }
 
+// سوپرادمین: اختصاص دستی مشاور به دانش‌آموز یا لغو اتصال (advisorId = null)
+// اگر ظرفیت مشاور/مؤسسه تکمیل باشد، اتصال برقرار می‌شود اما با capacityLocked: true (تا زمان پرداخت ارتقای ظرفیت قفل می‌ماند)
+async function assignStudentAdvisor(req, res, next) {
+  try {
+    const { id } = req.params;
+    const rawAdvisorId = req.body?.advisorId;
+    const advisorId = rawAdvisorId && String(rawAdvisorId).trim() ? String(rawAdvisorId).trim() : null;
+
+    const student = await prisma.user.findUnique({ where: { id } });
+    if (!student || student.role !== 'STUDENT') {
+      return res.status(404).json({ error: 'دانش‌آموز یافت نشد' });
+    }
+
+    if (!advisorId) {
+      await prisma.advisorStudentLink.deleteMany({ where: { studentId: id } });
+      await writeAuditLog(prisma, {
+        actorId: req.user.id,
+        action: 'ADMIN_UNLINK_STUDENT',
+        targetType: 'USER',
+        targetId: id,
+        details: { label: student.fullName },
+      });
+      return res.json({ message: 'اتصال دانش‌آموز به مشاور لغو شد', advisorId: null, capacityLocked: false });
+    }
+
+    const advisor = await prisma.user.findUnique({ where: { id: advisorId } });
+    if (!advisor || !['ADVISOR', 'SUPERADMIN'].includes(advisor.role) || advisor.status !== 'ACTIVE') {
+      return res.status(400).json({ error: 'مشاور انتخاب‌شده معتبر یا فعال نیست' });
+    }
+
+    const room = await getAdvisorRoom(advisor);
+    const locked = !room.ok;
+
+    await prisma.$transaction(async (tx) => {
+      await tx.advisorStudentLink.deleteMany({ where: { studentId: id, advisorId: { not: advisorId } } });
+      await tx.advisorStudentLink.upsert({
+        where: { advisorId_studentId: { advisorId, studentId: id } },
+        update: { status: 'ACTIVE', capacityLocked: locked },
+        create: { advisorId, studentId: id, status: 'ACTIVE', capacityLocked: locked },
+      });
+      await tx.user.update({
+        where: { id },
+        data: { instituteId: advisor.instituteId || null },
+      });
+    });
+
+    await writeAuditLog(prisma, {
+      actorId: req.user.id,
+      action: 'ADMIN_ASSIGN_STUDENT_ADVISOR',
+      targetType: 'USER',
+      targetId: id,
+      details: { label: student.fullName, advisorId, advisorName: advisor.fullName, capacityLocked: locked },
+    });
+
+    res.json({
+      message: locked
+        ? `دانش‌آموز به «${advisor.fullName}» متصل شد، اما به‌دلیل تکمیل ظرفیت تا زمان پرداخت ارتقای ظرفیت قفل می‌ماند.`
+        : `دانش‌آموز به «${advisor.fullName}» متصل شد.`,
+      advisorId,
+      advisorName: advisor.fullName,
+      capacityLocked: locked,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
+  assignStudentAdvisor,
   setAdvisorStudentLimit,
   setInstituteReferral,
   toStudentOverview,

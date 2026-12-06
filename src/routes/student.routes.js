@@ -8,6 +8,7 @@ const {
   setStudentWeeklyGoal,
   getMyAdvisor,
   chooseMyAdvisor,
+  respondKeepAdvisor,
 } = require('../controllers/student.controller');
 const {
   listMockExamScores,
@@ -32,6 +33,9 @@ router.get('/me/advisor', authenticate, requireRole('STUDENT'), getMyAdvisor);
 
 // دانش‌آموز: انتخاب مشاور توسط خودش (بعد از تکمیل رشته داخل پنل)
 router.post('/me/advisor', authenticate, requireRole('STUDENT'), validate(schemas.chooseAdvisor), chooseMyAdvisor);
+
+// دانش‌آموز: تأیید یا رد حفظ ارتباط با مشاوری که از آموزشگاه جدا شده (KEEP_PENDING)
+router.post('/me/advisor/keep-decision', authenticate, requireRole('STUDENT'), respondKeepAdvisor);
 
 // مشاور: تنظیم هدف هفتگی برای یک دانش‌آموز
 router.put(
